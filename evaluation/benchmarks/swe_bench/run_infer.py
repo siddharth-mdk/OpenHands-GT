@@ -370,6 +370,53 @@ def initialize_runtime(
     logger.info(obs, extra={'msg_type': 'OBSERVATION'})
     assert_and_raise(obs.exit_code == 0, f'Failed to git reset --hard: {str(obs)}')
 
+    # Apply custom patch AFTER git reset --hard
+    # At this point, the repository is at the base commit and in a clean state
+    logger.info('Applying custom patch to the repository...')
+
+    # Load patch from JSON file
+    with open("/home/sidm/test_info.json", 'r', encoding='utf-8') as f:
+        data = json.load(f)
+
+    patch = data[instance['instance_id']]['test_patch']
+
+    # Create patch application command that saves patch to temp file and applies it
+    patch_command = f"""
+    # Save the patch to a temporary file
+    cat > /tmp/custom_patch.patch << 'EOF'
+{patch}
+EOF
+
+    # Apply the patch using git apply
+    echo "Applying patch for instance $SWE_INSTANCE_ID"
+    git apply /tmp/custom_patch.patch
+
+    # Check if patch was applied successfully
+    if [ $? -eq 0 ]; then
+        echo "Patch applied successfully"
+        echo "Files modified:"
+        git status --porcelain
+    else
+        echo "Patch application failed"
+        exit 1
+    fi
+
+    # Clean up temporary patch file
+    rm /tmp/custom_patch.patch
+    """
+
+    action = CmdRunAction(command=patch_command.strip())
+    action.set_hard_timeout(600)
+    logger.info(action, extra={'msg_type': 'ACTION'})
+    obs = runtime.run_action(action)
+    logger.info(obs, extra={'msg_type': 'OBSERVATION'})
+    logger.info(obs, extra={'msg_type': 'OBSERVATION'})
+    if obs.exit_code != 0:
+        logger.warning(f'Custom patch application had non-zero exit code: {obs.exit_code}')
+        logger.warning(f'Patch output: {obs.content}')
+    else:
+        logger.info('Custom patch applied successfully')
+
     action = CmdRunAction(
         command='for remote_name in $(git remote); do git remote remove "${remote_name}"; done'
     )
@@ -763,6 +810,36 @@ if __name__ == '__main__':
     set_dataset_type(args.dataset)
 
     swe_bench_tests = filter_dataset(dataset.to_pandas(), 'instance_id')
+
+    # Modify problem_statement for all instances
+    def modify_problem_statement(row):
+        original_problem_statement = row['problem_statement']
+        instance_id = row['instance_id']
+
+        with open("/home/sidm/test_info.json", 'r', encoding='utf-8') as f:
+            data = json.load(f)
+
+        failed_tests = data[instance_id]["failed_tests"]
+        explanation = "\n\n---\n\n"
+        explanation += "Note on Failing Tests:\n"
+        explanation += (
+            "The following tests are currently failing, likely due to the issue described above. "
+            "These tests can serve as concrete examples of the bug and help validate any fix:\n\n"
+        )
+        explanation += "\n".join(f"- `{test}`" for test in failed_tests)
+
+        # Append to the existing problem_statement
+        row["problem_statement"] += explanation
+        return row["problem_statement"]
+
+    # Apply the modification to all instances
+    if 'problem_statement' in swe_bench_tests.columns:
+        logger.info('Modifying problem_statement for all instances...')
+        swe_bench_tests['problem_statement'] = swe_bench_tests.apply(modify_problem_statement, axis=1)
+        logger.info('Problem statement modification completed.')
+    else:
+        logger.warning('problem_statement column not found in dataset')
+
     logger.info(
         f'Loaded dataset {args.dataset} with split {args.split}: {len(swe_bench_tests)} tasks'
     )
